@@ -38,6 +38,8 @@ let sourceGain      = null;
 let satDryGain      = null;
 let satDriveGain    = null;
 let waveShaper      = null;
+let harmWaveShapers = [];
+let harmMix         = null;
 let satWetGain      = null;
 let postSat         = null;
 let hornBPFs        = [];
@@ -47,6 +49,9 @@ let noiseSource     = null;
 let noiseBPF        = null;
 let noiseRPMGain    = null;
 let noiseEnableGain = null;
+let multibandsplitter = null;
+let multibandComps  = [];
+let multibandMerge  = null;
 
 // Effect toggle state (persists across play/stop)
 const fx = { noise: false, horn: false, sat: false };
@@ -94,6 +99,7 @@ let mediaRecorder = null;
 let recChunks    = [];
 let recTimer     = null;
 let recCountdown = 0;
+let wobblePhase  = 0; // for mechanical wobble LFO
 
 // ── Note names ────────────────────────────────────────────────────────────────
 const NOTE_NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
@@ -141,13 +147,23 @@ function updateAllParams() {
   p.get('wailShape').value    = currentWailShape;
 }
 
-// ── Waveshaper curve ──────────────────────────────────────────────────────────
+// ── Waveshaper curves ─────────────────────────────────────────────────────────
 function makeTanhCurve(drive, samples = 512) {
   const curve = new Float32Array(samples);
   const norm  = Math.tanh(drive);
   for (let i = 0; i < samples; i++) {
     const x = (i * 2) / (samples - 1) - 1;
     curve[i] = Math.tanh(drive * x) / norm;
+  }
+  return curve;
+}
+
+function makeHarmonicCurve(harmonicContent, samples = 512) {
+  const curve = new Float32Array(samples);
+  const norm  = Math.tanh(harmonicContent * 0.5);
+  for (let i = 0; i < samples; i++) {
+    const x = (i * 2) / (samples - 1) - 1;
+    curve[i] = Math.tanh(harmonicContent * x * (0.3 + 0.7 * Math.sin(2 * Math.PI * harmonicContent * x))) / norm;
   }
   return curve;
 }
@@ -191,6 +207,19 @@ function buildSharedChain() {
   waveShaper   = audioCtx.createWaveShaper();
   waveShaper.curve      = makeTanhCurve(getVal('satDrive'));
   waveShaper.oversample = '4x';
+
+  // Harmonic distortion layer (parallel waveshapers for richness)
+  harmMix = audioCtx.createGain(); harmMix.gain.value = 0;
+  harmWaveShapers = [];
+  for (let i = 0; i < 3; i++) {
+    const hs = audioCtx.createWaveShaper();
+    hs.curve = makeHarmonicCurve(1.5 + i * 0.8);
+    hs.oversample = '4x';
+    harmWaveShapers.push(hs);
+    satDriveGain.connect(hs);
+    hs.connect(harmMix);
+  }
+
   satWetGain   = audioCtx.createGain(); satWetGain.gain.value  = fx.sat ? 1 : 0;
   postSat      = audioCtx.createGain(); postSat.gain.value      = 1;
 
@@ -198,6 +227,7 @@ function buildSharedChain() {
   sourceGain.connect(satDriveGain);
   satDriveGain.connect(waveShaper);
   waveShaper.connect(satWetGain);
+  harmMix.connect(satWetGain);
   satDryGain.connect(postSat);
   satWetGain.connect(postSat);
 
@@ -231,7 +261,40 @@ function buildSharedChain() {
   });
   postSat.connect(postHorn);
   hornBoostGain.connect(postHorn);
-  postHorn.connect(analyserNode);
+
+  // Multiband compression for mechanical character
+  multibandComps = [];
+  multibandsplitter = audioCtx.createGain();
+  multibandMerge = audioCtx.createGain();
+
+  // Create 3 bands: bass (0–400Hz), mid (400–2500Hz), treble (2500Hz+)
+  const bandData = [
+    { type: 'lowpass', freq: 400, compRatio: 4, compThreshold: -20 },
+    { type: 'bandpass', freq: 1200, Q: 1, compRatio: 3, compThreshold: -18 },
+    { type: 'highpass', freq: 2500, compRatio: 2.5, compThreshold: -15 }
+  ];
+
+  bandData.forEach((band, i) => {
+    const filter = audioCtx.createBiquadFilter();
+    filter.type = band.type;
+    filter.frequency.value = band.freq;
+    if (band.Q) filter.Q.value = band.Q;
+
+    const comp = audioCtx.createDynamicsCompressor();
+    comp.threshold.value = band.compThreshold;
+    comp.knee.value = 10;
+    comp.ratio.value = band.compRatio;
+    comp.attack.value = 0.005;
+    comp.release.value = 0.1;
+
+    filter.connect(comp);
+    comp.connect(multibandMerge);
+    multibandComps.push({ filter, comp });
+
+    postHorn.connect(filter);
+  });
+
+  multibandMerge.connect(analyserNode);
 
   // Sync sub-control dim state
   document.getElementById('satDriveRow').classList.toggle('dim',    !fx.sat);
@@ -475,6 +538,8 @@ function teardownSourceNodes() {
   safe(twoToneOsc,      'stop');       twoToneOsc      = null;
   elecBPF1 = null; elecBPF2 = null; elecHumGain = null;
   q2PhaserGain = null; twoToneGapGain = null;
+  harmWaveShapers = []; harmMix = null;
+  multibandComps = []; multibandsplitter = null; multibandMerge = null;
 }
 
 // ── Audio setup ───────────────────────────────────────────────────────────────
@@ -734,6 +799,18 @@ async function startRecording() {
 function animate() {
   animFrame = requestAnimationFrame(animate);
   frameCount++;
+
+  // Mechanical wobble: modulate baseRPM by ±3% with slow LFO (0.8 Hz)
+  if (isPlaying && workletNode && audioCtx) {
+    const wobbleDepth = 0.03;
+    const wobbleFreq = 0.8;
+    wobblePhase += wobbleFreq / 60; // advance phase
+    if (wobblePhase >= 1) wobblePhase -= 1;
+    const wobbleMod = Math.sin(2 * Math.PI * wobblePhase);
+    const baseRPMVal = getVal('baseRPM');
+    const wobbledRPM = baseRPMVal * (1 + wobbleMod * wobbleDepth);
+    workletNode.parameters.get('baseRPM').value = wobbledRPM;
+  }
 
   // Drive electronic osc frequency from wail controls
   if (isPlaying && synthMode === 'electronic' && electronicOsc && audioCtx) {
